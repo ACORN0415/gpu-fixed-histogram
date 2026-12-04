@@ -1,6 +1,6 @@
 # PyTorch GPU 최적화
 
-[English](README.md)
+[English](README.md) · [개발 진행표](PROGRESS.ko.md)
 
 PyTorch와 Triton으로 GPU 커널을 구현하고 재현 가능한 벤치마크로 비교합니다. 현재 고정 크기 히스토그램, 그룹 행렬곱, 토큰 읽기 융합을 다룹니다.
 

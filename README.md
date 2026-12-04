@@ -1,6 +1,6 @@
 # PyTorch GPU optimization
 
-[한국어](README.ko.md)
+[한국어](README.ko.md) · [Development progress](PROGRESS.md)
 
 GPU kernel experiments and reproducible benchmarks for PyTorch and Triton. Current experiments cover fixed-size histograms, grouped matrix multiplication, and fused token gathering.
 
