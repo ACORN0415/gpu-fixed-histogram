@@ -173,3 +173,15 @@ For 32 tokens and 32 experts on RTX 3080, wall time for projection and routing f
 ```
 
 [Projection and top-k comparison](results/rtx3080/moe-linear-router.csv)
+
+### Weight-only INT8 MoE
+
+`quantize_expert_weights` stores symmetric INT8 weights and one FP32 scale per expert output channel. The direct grouped GEMM loads INT8 codes, converts them to the input floating dtype for the dot product, and applies the scales to the FP32 accumulator. It avoids materializing a full dequantized weight tensor. Activations remain FP16 or BF16. Packing is done once outside the inference benchmark.
+
+On the RTX 3080, the 32-expert, 1,024-token case used **216 → 108.47 MiB** of resident expert weights, including scales. Its median forward time was **895.94 → 919.70 µs** over three runs. For 64 tokens, CUDA Graph time was **220.03 → 164.27 µs**, while ordinary wall time was similar. Across four synthetic inputs, relative output L2 error against FP16 was **1.23–1.37%**. These figures measure numerical error at the expert output. End-to-end model quality and comparisons against torchao or vLLM's INT8 kernels are outside this experiment.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_quantization_bench.py)
+```
+
+[Weight residency, latency, and output error](results/rtx3080/moe-int8.csv)
