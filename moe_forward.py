@@ -111,7 +111,7 @@ def combine(source, inverse, probabilities):
 
 @torch.no_grad()
 def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
-                scheduler="direct"):
+                scheduler="direct", fused_swiglu=False):
     """Return one output row per token, with FP32 weighted accumulation.
 
     Weights are [experts, hidden, 2*intermediate] and
@@ -119,6 +119,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     route must have been prepared for the same IDs. Supports up to 1,024 experts
     and 16 assignments per token. Routing probabilities are
     applied after the down projection, and may be FP16, BF16, or FP32.
+    Set fused_swiglu to compute the activation inside the gate/up projection.
     """
     if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
             or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
@@ -136,8 +137,9 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     with torch.cuda.device(a.device):
         if route is None:
             route = prepare_route(expert_ids, gate_up.shape[0])
-        first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens)
-        activated = swiglu(first)
+        first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens,
+                                    swiglu=fused_swiglu)
+        activated = first if fused_swiglu else swiglu(first)
         del first
         project = grouped_gemm_direct if scheduler == "direct" else grouped_gemm_mapped
         second = project(activated, down, route.offsets, config=config)

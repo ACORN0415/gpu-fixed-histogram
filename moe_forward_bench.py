@@ -1,5 +1,6 @@
 """Compare complete routed experts on aligned and tail-heavy synthetic inputs."""
 
+import argparse
 import csv
 
 import torch
@@ -46,12 +47,12 @@ def check_graph():
         ids = torch.randint(3, (7, 2), device="cuda")
         p = torch.ones((7, 2), device="cuda") / 2
         assert moe_forward(a[:0], w1, w2, ids[:0], p[:0]).shape == (0, 17)
-        for scheduler in ("direct", "mapped-down"):
-            moe_forward(a, w1, w2, ids, p, scheduler=scheduler)
+        for scheduler, fused_swiglu in (("direct", False), ("mapped-down", False), ("direct", True)):
+            moe_forward(a, w1, w2, ids, p, scheduler=scheduler, fused_swiglu=fused_swiglu)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                actual = moe_forward(a, w1, w2, ids, p, scheduler=scheduler)
+                actual = moe_forward(a, w1, w2, ids, p, scheduler=scheduler, fused_swiglu=fused_swiglu)
             for _ in range(2):
                 ids.add_(1).remainder_(5)
                 p[:, 0] = 0.75
@@ -63,11 +64,15 @@ def check_graph():
 
 @torch.no_grad()
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epilogue", action="store_true", help="include fused gate/up epilogue trials")
+    args = parser.parse_args()
     torch.manual_seed(23)
     torch.backends.cuda.matmul.allow_tf32 = False
     check_graph()
     print(torch.__version__, torch.cuda.get_device_name(), flush=True)
-    with open("moe-forward.csv", "w", newline="") as file:
+    filename = "moe-forward-epilogue.csv" if args.epilogue else "moe-forward.csv"
+    with open(filename, "w", newline="") as file:
         writer = csv.writer(file, lineterminator="\n")
         writer.writerow(("experts", "tokens", "hidden", "intermediate", "top_k", "distribution",
                          "route_mode", "method", "median_us", "peak_allocated_bytes"))
@@ -94,6 +99,14 @@ def main():
                         "mapped-down-64x128": lambda: moe_forward(
                             a, w1, w2, ids, p, route=route, scheduler="mapped-down"),
                     }
+                    if args.epilogue:
+                        methods.update({
+                            "epilogue-64x128": lambda: moe_forward(
+                                a, w1, w2, ids, p, route=route, fused_swiglu=True),
+                            "epilogue-32x64": lambda: moe_forward(
+                                a, w1, w2, ids, p, route=route, fused_swiglu=True,
+                                config={"BLOCK_M": 32, "BLOCK_N": 64}),
+                        })
                     if route is None:
                         methods["fused-torch-routing"] = lambda: moe_forward(
                             a, w1, w2, ids, p, route=prepare_route(ids, e, fused=False))

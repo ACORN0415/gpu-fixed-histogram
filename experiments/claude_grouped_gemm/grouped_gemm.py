@@ -37,7 +37,7 @@ DEFAULT_CONFIG = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=
 def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-               token_ids=None, input_rows=0):
+               token_ids=None, input_rows=0, SWIGLU: tl.constexpr = False):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -54,6 +54,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
               + rk[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    if SWIGLU:
+        up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
         input_mask = rk[None, :] < k_left
@@ -62,9 +64,16 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         b = tl.load(b_ptrs, mask=rk[:, None] < k_left, other=0.0)
         acc = tl.dot(a, b, acc)  # fp16/bf16 operands, fp32 accumulation
+        if SWIGLU:
+            up = tl.load(b_ptrs + N * stride_bn, mask=rk[:, None] < k_left, other=0.0)
+            up_acc = tl.dot(a, up, up_acc)
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
     c_ptrs = c_ptr + rows.to(tl.int64)[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+    if SWIGLU:
+        gate = acc.to(c_ptr.dtype.element_ty).to(tl.float32)
+        activated = (gate / (1.0 + tl.exp(-gate))).to(c_ptr.dtype.element_ty).to(tl.float32)
+        acc = activated * up_acc.to(c_ptr.dtype.element_ty).to(tl.float32)
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=(rows[:, None] < row_end) & mask_n[None, :])
 
 
@@ -92,7 +101,8 @@ def grouped_gemm_direct_kernel(
         a_ptr, b_ptr, c_ptr, offs_ptr, M, N, K, E, num_slots,
         stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-        BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr, token_ids=None, input_rows=0):
+        BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr, token_ids=None, input_rows=0,
+        SWIGLU: tl.constexpr = False):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
     live = e_idx < E
@@ -108,7 +118,7 @@ def grouped_gemm_direct_kernel(
     if row_start < end:
         _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
-                   BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows)
+                   BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows, SWIGLU)
 
 
 @triton.jit
@@ -159,7 +169,7 @@ def num_row_slots(M, E, block_m):
     return E + M // block_m
 
 
-def _check(a, b, offs, out, output_rows=None):
+def _check(a, b, offs, out, output_rows=None, output_columns=None):
     if a.ndim != 2 or b.ndim != 3:
         raise ValueError("expected a [M, K] and b [E, K, N]")
     if a.dtype not in (torch.float16, torch.bfloat16) or b.dtype != a.dtype:
@@ -172,7 +182,8 @@ def _check(a, b, offs, out, output_rows=None):
         raise ValueError("a, b and offs must share a device (offs stays on the GPU)")
     if b.shape[0] == 0:
         raise ValueError("expected at least one expert")
-    M, N = a.shape[0] if output_rows is None else output_rows, b.shape[2]
+    M = a.shape[0] if output_rows is None else output_rows
+    N = b.shape[2] if output_columns is None else output_columns
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=a.dtype)
     elif out.shape != (M, N) or out.dtype != a.dtype or out.device != a.device:
@@ -185,12 +196,14 @@ def _strides(a, b, out):
             out.stride(0), out.stride(1))
 
 
-def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None):
+def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, swiglu=False):
     """Return grouped outputs, optionally gathering token rows inside GEMM.
 
     With token_ids, offs splits the assignments rather than the input rows.
     Repeated token IDs are independent assignments. Supply in-range indices
     and ordered GPU offsets; forward only.
+    With swiglu, the first half of the weight columns is the gate projection
+    and the second half is the up projection. Outputs have half as many columns.
     """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     if token_ids is not None:
@@ -198,7 +211,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None):
                 or token_ids.dtype not in (torch.int32, torch.int64) or not token_ids.is_contiguous()):
             raise ValueError("Expected contiguous 1-D CUDA int32 or int64 token IDs")
     output_rows = None if token_ids is None else token_ids.numel()
-    out = _check(a, b, offs, out, output_rows)
+    if swiglu and (b.ndim != 3 or b.shape[2] % 2):
+        raise ValueError("SwiGLU requires an even number of weight columns")
+    output_columns = b.shape[2] // 2 if swiglu else None
+    out = _check(a, b, offs, out, output_rows, output_columns)
     input_rows, K = a.shape
     M, N = out.shape
     E = b.shape[0]
@@ -214,6 +230,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None):
             BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
             BLOCK_E=max(16, triton.next_power_of_2(E)), GROUP_M=cfg["GROUP_M"],
             token_ids=token_ids, input_rows=input_rows,
+            SWIGLU=swiglu,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return out
 

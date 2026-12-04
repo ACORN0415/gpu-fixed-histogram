@@ -86,3 +86,15 @@ With routing preparation included, the 1,024-token, 8-expert, skewed top-4 case 
 ```
 
 [MoE forward benchmark CSV](results/rtx3080/moe-forward.csv)
+
+#### SwiGLU in the gate/up projection
+
+Set `fused_swiglu=True` to compute the pair of gate/up tiles and apply SwiGLU before writing the activation. This saves the full pre-activation buffer. The epilogue holds two FP32 accumulators, so its tile configuration and performance should be checked on the target GPU.
+
+At identical 64×128 tiles on the RTX 3080, this improved all 16 measured conditions by **1.02–1.54×** over the path with a separate SwiGLU kernel. In the 1,024-token skewed top-4 case with routing preparation, time fell from **409.43 to 381.26 µs** and peak allocation above resident inputs fell from about **24 to 12 MiB**. The Python API keeps the existing default and exposes the fused path explicitly.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_forward_bench.py --epilogue)
+```
+
+[Matched-tile epilogue results](results/rtx3080/moe-forward-epilogue.csv)
