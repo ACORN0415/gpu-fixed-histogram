@@ -16,7 +16,7 @@ The measured results below come from an RTX 3080. Each milestone links to the co
 
 - [x] Compare against vLLM with matching routing, SwiGLU, weights, dtype, and output combination. [RTX 3080 results](results/rtx3080/moe-vllm.csv)
 - [ ] Measure the same routed workloads on additional GPU architectures.
-- [ ] Validate a schedule-selection policy on shapes held out from tuning.
+- [x] Evaluate separate projection tiles on held-out token counts. One setting did not generalize across shapes. [Validation](results/rtx3080/moe-tile-validation.csv)
 
 ## Watch a benchmark as it runs
 

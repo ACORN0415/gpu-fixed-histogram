@@ -112,3 +112,16 @@ The [comparison harness](moe_vllm_bench.py) calls vLLM 0.34.0's unquantized Trit
 Values are medians across three runs. Wall timings include route preparation and host dispatch. Graph timings use CUDA events during replay. The project used less peak PyTorch allocated memory in all eight cases, and timing rankings varied by shape and measurement mode. This is an expert-forward benchmark with precomputed top-k assignments.
 
 With a separate Python 3.12 environment that has vLLM 0.34.0 installed, run `moe_vllm_bench.py` from the desired output directory. [Three-run CSV](results/rtx3080/moe-vllm.csv)
+
+#### Tuning the two projections separately
+
+`moe_forward(..., config=..., down_config=...)` allows different tiles for the gate/up and down projections. In a 40-combination graph sweep tuned on balanced routing at 2,048 tokens, the best pair used 128×64 for gate/up and 64×128 for down (K tile 32 for both).
+
+Three fresh samples per size and distribution were evaluated with those settings fixed, including held-out token counts of 1,792 and 2,304. At 2,048 balanced tokens the default and selected tiles took **1,245 and 1,254 µs** wall time. At 2,304 balanced tokens their wall times were **1,592 and 1,733 µs**. The API retains the default tiles. Compare timings within the same validation session.
+
+```bash
+# Use the isolated environment with vLLM 0.34.0.
+python /path/to/torch-gpu-optimization/moe_tile_tune.py
+```
+
+[Tile sweep](results/rtx3080/moe-tile-sweep.csv) · [Held-out validation](results/rtx3080/moe-tile-validation.csv)

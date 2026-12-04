@@ -111,7 +111,7 @@ def combine(source, inverse, probabilities):
 
 @torch.no_grad()
 def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
-                scheduler="direct", fused_swiglu=False):
+                scheduler="direct", fused_swiglu=False, down_config=None):
     """Return one output row per token, with FP32 weighted accumulation.
 
     Weights are [experts, hidden, 2*intermediate] and
@@ -120,6 +120,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     and 16 assignments per token. Routing probabilities are
     applied after the down projection, and may be FP16, BF16, or FP32.
     Set fused_swiglu to compute the activation inside the gate/up projection.
+    Set down_config to tune the second projection independently of config.
     """
     if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
             or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
@@ -142,6 +143,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         activated = first if fused_swiglu else swiglu(first)
         del first
         project = grouped_gemm_direct if scheduler == "direct" else grouped_gemm_mapped
-        second = project(activated, down, route.offsets, config=config)
+        second = project(activated, down, route.offsets,
+                         config=config if down_config is None else down_config)
         del activated
         return combine(second, route.inverse, probabilities.contiguous())
