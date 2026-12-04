@@ -160,3 +160,15 @@ RTX 3080의 32토큰·전문가 32개·top-2 조건에서 라우터 CUDA Graph �
 ```
 
 [라우터 벤치마크](results/rtx3080/moe-router.csv)
+
+### 라우터 행렬곱과 top-k 융합
+
+`fused_linear_topk`는 FP16이나 BF16 입력으로 최대 128개 전문가의 점수를 계산하고 바로 top-k 선택과 정규화를 합니다. 선택된 전문가 번호와 확률만 기록해 전체 점수 행렬의 임시 버퍼를 없앱니다. `moe_forward_from_projection`으로 기존 전문가 경로에 연결할 수 있습니다.
+
+RTX 3080의 32토큰·32전문가 조건에서, PyTorch 행렬곱 뒤 Triton top-k를 호출하는 기존 경로 대비 라우터 전체 시간이 **111.46 → 68.92 µs**, 전문가 순방향까지 포함한 시간은 **405.88 → 350.46 µs**로 줄었습니다. 256토큰·128전문가에서는 라우터 CUDA Graph 시간이 **5.43 → 7.90 µs**로 늘었고, 전체 순방향 시간은 거의 같았습니다. 소규모 배치에서 선택할 수 있는 경로로 제공합니다.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_linear_router_bench.py)
+```
+
+[라우터 행렬곱 및 top-k 비교](results/rtx3080/moe-linear-router.csv)

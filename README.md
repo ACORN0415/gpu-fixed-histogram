@@ -161,3 +161,15 @@ In the 32-token, 32-expert, top-2 case, batched CUDA Graph measurements on RTX 3
 ```
 
 [Router benchmark](results/rtx3080/moe-router.csv)
+
+### Router projection fused with top-k
+
+`fused_linear_topk` projects FP16 or BF16 activations to up to 128 expert scores and immediately selects and normalizes top-k. It writes the selected IDs and probabilities without allocating a full score matrix. `moe_forward_from_projection` connects it to the expert path.
+
+For 32 tokens and 32 experts on RTX 3080, wall time for projection and routing fell from **111.46 to 68.92 µs** versus a separate PyTorch matrix multiply plus the Triton top-k router. Whole-forward time fell from **405.88 to 350.46 µs**. At 256 tokens and 128 experts, router CUDA Graph time rose from **5.43 to 7.90 µs**, and whole-forward wall time was nearly unchanged. This is an optional small-batch path.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_linear_router_bench.py)
+```
+
+[Projection and top-k comparison](results/rtx3080/moe-linear-router.csv)
