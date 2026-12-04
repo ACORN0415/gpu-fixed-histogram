@@ -1,0 +1,145 @@
+"""Forward-only FP16/BF16 MoE experts with GPU-resident top-k routing."""
+
+from typing import NamedTuple
+
+import torch
+import triton
+import triton.language as tl
+
+from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct, grouped_gemm_mapped
+
+
+class Route(NamedTuple):
+    tokens: torch.Tensor
+    offsets: torch.Tensor
+    inverse: torch.Tensor
+
+
+@triton.jit
+def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, count,
+                    experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
+                    expert_block: tl.constexpr):
+    pid = tl.program_id(0)
+    i = pid * block + tl.arange(0, block)
+    assignment = tl.load(permutation + i, i < count, 0)
+    tl.store(tokens + i, assignment // top_k, i < count)
+    tl.store(inverse + assignment, i, i < count)
+    if pid == 0:
+        expert = tl.arange(0, expert_block)
+        lo = tl.full((expert_block,), 0, tl.int32)
+        hi = tl.full((expert_block,), count, tl.int32)
+        while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+            active = lo < hi
+            mid = lo + (hi - lo) // 2
+            value = tl.load(sorted_ids + mid, active, 0)
+            advance = active & (value <= expert)
+            lo = tl.where(advance, mid + 1, lo)
+            hi = tl.where(active & ~advance, mid, hi)
+        tl.store(offsets + expert, lo, expert < experts)
+
+
+def prepare_route(expert_ids, experts, *, fused=True):
+    """Sort assignments by expert and retain the inverse for token-order output."""
+    if (expert_ids.ndim != 2 or not expert_ids.is_cuda
+            or expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.shape[1] == 0
+            or not 1 <= experts <= 1024 or expert_ids.numel() > 2**31 - 1):
+        raise ValueError("Expected a CUDA integer [tokens, top_k] tensor and a valid expert count")
+    top_k = expert_ids.shape[1]
+    sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
+    if fused:
+        tokens = torch.empty_like(permutation, dtype=torch.int32)
+        offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
+        inverse = torch.empty_like(tokens)
+        with torch.cuda.device(expert_ids.device):
+            _route_metadata[(max(1, triton.cdiv(permutation.numel(), 256)),)](
+                sorted_experts, permutation, tokens, offsets, inverse, permutation.numel(),
+                experts, top_k, 256, triton.next_power_of_2(experts),
+            )
+        return Route(tokens, offsets, inverse)
+    bounds = torch.arange(experts, device=expert_ids.device, dtype=expert_ids.dtype)
+    offsets = torch.searchsorted(sorted_experts, bounds, right=True, out_int32=True)
+    positions = torch.arange(permutation.numel(), device=expert_ids.device, dtype=torch.int32)
+    inverse = torch.empty_like(positions).scatter_(0, permutation, positions)
+    return Route((permutation // top_k).to(torch.int32), offsets, inverse)
+
+
+@triton.jit
+def _swiglu_kernel(source, output, total, width: tl.constexpr, block: tl.constexpr):
+    index = tl.program_id(0) * block + tl.arange(0, block)
+    row, column = index // width, index % width
+    gate = tl.load(source + row * (2 * width) + column, index < total, 0)
+    up = tl.load(source + row * (2 * width) + width + column, index < total, 0)
+    gate_fp32 = gate.to(tl.float32)
+    activated = (gate_fp32 / (1.0 + tl.exp(-gate_fp32))).to(gate.dtype)
+    tl.store(output + index, activated.to(tl.float32) * up.to(tl.float32), index < total)
+
+
+@triton.jit
+def _combine_kernel(source, inverse, probabilities, output, total,
+                    hidden: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr):
+    index = tl.program_id(0) * block + tl.arange(0, block)
+    token, column = index // hidden, index % hidden
+    acc = tl.full((block,), 0, tl.float32)
+    for i in tl.static_range(top_k):
+        assignment = token * top_k + i
+        row = tl.load(inverse + assignment, index < total, 0)
+        value = tl.load(source + row.to(tl.int64) * hidden + column, index < total, 0)
+        weight = tl.load(probabilities + assignment, index < total, 0)
+        acc += value.to(tl.float32) * weight.to(tl.float32)
+    tl.store(output + index, acc, index < total)
+
+
+def swiglu(source):
+    rows, doubled = source.shape
+    width = doubled // 2
+    out = torch.empty((rows, width), device=source.device, dtype=source.dtype)
+    if out.numel():
+        _swiglu_kernel[(triton.cdiv(out.numel(), 256),)](source, out, out.numel(), width, 256)
+    return out
+
+
+def combine(source, inverse, probabilities):
+    tokens, top_k = probabilities.shape
+    hidden = source.shape[1]
+    out = torch.empty((tokens, hidden), device=source.device, dtype=source.dtype)
+    if out.numel():
+        _combine_kernel[(triton.cdiv(out.numel(), 256),)](
+            source, inverse, probabilities, out, out.numel(), hidden, top_k, 256,
+        )
+    return out
+
+
+@torch.no_grad()
+def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
+                scheduler="direct"):
+    """Return one output row per token, with FP32 weighted accumulation.
+
+    Weights are [experts, hidden, 2*intermediate] and
+    [experts, intermediate, hidden]. Expert IDs must be in range. A supplied
+    route must have been prepared for the same IDs. Supports up to 1,024 experts
+    and 16 assignments per token. Routing probabilities are
+    applied after the down projection, and may be FP16, BF16, or FP32.
+    """
+    if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
+            or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
+            or expert_ids.shape[0] != a.shape[0] or not 1 <= expert_ids.shape[1] <= 16
+            or gate_up.shape[0] != down.shape[0] or gate_up.shape[1] != a.shape[1]
+            or down.shape[2] != a.shape[1] or gate_up.shape[2] != 2 * down.shape[1]
+            or min(a.shape[1], down.shape[1], down.shape[0]) == 0 or down.shape[0] > 1024
+            or a.dtype not in (torch.float16, torch.bfloat16)
+            or gate_up.dtype != a.dtype or down.dtype != a.dtype
+            or probabilities.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or not a.is_cuda or any(t.device != a.device for t in (gate_up, down, expert_ids, probabilities))):
+        raise ValueError("Incompatible CUDA MoE tensors")
+    if scheduler not in ("direct", "mapped-down"):
+        raise ValueError("Expected direct or mapped-down scheduling")
+    with torch.cuda.device(a.device):
+        if route is None:
+            route = prepare_route(expert_ids, gate_up.shape[0])
+        first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens)
+        activated = swiglu(first)
+        del first
+        project = grouped_gemm_direct if scheduler == "direct" else grouped_gemm_mapped
+        second = project(activated, down, route.offsets, config=config)
+        del activated
+        return combine(second, route.inverse, probabilities.contiguous())

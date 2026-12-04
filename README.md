@@ -74,3 +74,15 @@ On the RTX 3080, for 16,384 shuffled assignments across 32 experts with skewed r
 ```
 
 [Gather comparison CSV](results/rtx3080/grouped-gemm-gather.csv)
+
+### Routed SwiGLU expert forward pass
+
+The [MoE prototype](moe_forward.py) accepts GPU top-k expert IDs and probabilities. It sorts assignments, builds the route metadata in one GPU kernel, gathers tokens inside the gate/up projection, applies SwiGLU, performs the down projection, and combines the weighted expert outputs with FP32 accumulation. Direct and mapped down-projection schedulers are selectable.
+
+With routing preparation included, the 1,024-token, 8-expert, skewed top-4 case took **584.95 µs** using separate operations and **429.40 µs** with the fused 64×128 path. Peak PyTorch allocation above resident inputs fell from approximately **32 MiB to 24 MiB**. The baseline uses the same grouped GEMM kernel and PyTorch operations for preparation, token gathering, activation, and combination. The benchmark starts with top-k IDs and probabilities and runs on one RTX 3080. It does not include router logits or a vLLM run.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_forward_bench.py)
+```
+
+[MoE forward benchmark CSV](results/rtx3080/moe-forward.csv)

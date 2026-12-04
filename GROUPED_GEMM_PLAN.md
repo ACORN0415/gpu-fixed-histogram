@@ -35,3 +35,5 @@ The [matched-tile CUDA Graph sweep](results/rtx3080/grouped-gemm-graph.csv) comp
 ## Gather fusion follow-up
 
 The direct scheduler optionally reads input rows through a CUDA token-ID array. Repeated IDs remain separate assignments in the packed output. The [gather benchmark](results/rtx3080/grouped-gemm-gather.csv) compares the fused path with `index_select` followed by the same grouped kernel. It checks graph replay after changing IDs and group offsets. This isolates the materialized-gather cost. A full routed layer and vLLM comparison would also need matching routing, activation, and combine semantics.
+
+The routed expert [forward implementation](moe_forward.py) extends gather fusion through SwiGLU, the down projection, and weighted combination. The [benchmark](results/rtx3080/moe-forward.csv) varies tile sizes and compares direct scheduling against building a tile map for the down projection. It separately measures prepared routing and prepares routing from device top-k IDs. The experiments leave schedule choice configurable pending broader validation.
