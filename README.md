@@ -98,3 +98,17 @@ At identical 64×128 tiles on the RTX 3080, this improved all 16 measured condit
 ```
 
 [Matched-tile epilogue results](results/rtx3080/moe-forward-epilogue.csv)
+
+### vLLM comparison on RTX 3080
+
+The [comparison harness](moe_vllm_bench.py) calls vLLM 0.34.0's unquantized Triton `fused_experts` and this project's fused SwiGLU path with the same FP16 weights, inputs, and GPU top-k assignments. It checks both outputs against the separate-operations reference. Both implementations ran in the same Python 3.12, PyTorch 2.14.0+cu132, and Triton 3.8.0 environment. vLLM selected its default configurations because no RTX 3080-specific tuned profiles matched these shapes.
+
+| Tokens and routing | vLLM wall | Project wall | vLLM graph | Project graph | Peak bytes above resident inputs, vLLM / project |
+|---|---:|---:|---:|---:|---:|
+| 256, balanced | 359 µs | 371 µs | 47 µs | 72 µs | 1.63 / 0.75 MiB |
+| 1,024, skewed | 449 µs | 382 µs | 516 µs | 360 µs | 25.02 / 12.03 MiB |
+| 2,048, balanced | 1,510 µs | 1,910 µs | 1,648 µs | 1,799 µs | 75.05 / 36.06 MiB |
+
+Values are medians across three runs. Wall timings include route preparation and host dispatch. Graph timings use CUDA events during replay. The project used less peak PyTorch allocated memory in all eight cases, and timing rankings varied by shape and measurement mode. This is an expert-forward benchmark with precomputed top-k assignments.
+
+With a separate Python 3.12 environment that has vLLM 0.34.0 installed, run `moe_vllm_bench.py` from the desired output directory. [Three-run CSV](results/rtx3080/moe-vllm.csv)
