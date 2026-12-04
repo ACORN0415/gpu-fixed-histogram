@@ -59,3 +59,15 @@ mkdir -p results/local
 ```
 
 [설계 및 참고 논문](GROUPED_GEMM_PLAN.md) · [일반 호출 시간과 피크 메모리](results/rtx3080/grouped-gemm.csv) · [동일 타일 CUDA Graph 결과](results/rtx3080/grouped-gemm-graph.csv)
+
+### 토큰 읽기와 그룹 행렬곱 융합
+
+직접 탐색 경로에 CUDA 토큰 번호를 넘기면 행렬곱 커널이 입력 행을 직접 읽습니다. 토큰이 여러 전문가에 배정된 경우에도 배정마다 출력 행을 하나씩 만듭니다. 비교 기준은 같은 입력 행을 `index_select`로 먼저 모은 뒤 동일한 그룹 행렬곱을 호출하는 방식입니다. 측정 범위는 이미 계산된 라우팅 정보부터 배정별 순방향 출력까지입니다.
+
+RTX 3080에서 32개 전문가에 편향된 16,384개 배정의 토큰 순서를 섞은 경우, **971.25 µs에서 875.18 µs**로 줄었습니다. 기존 입력을 제외한 PyTorch 피크 할당량은 **76 MiB에서 44 MiB**로 줄었습니다. 생략한 입력 버퍼는 16,384 × 1,024개의 FP16 원소였습니다. CUDA Graph에서 토큰 번호와 그룹 경계를 함께 바꾼 뒤에도 기준 결과와 일치했습니다.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_gather_bench.py)
+```
+
+[토큰 읽기 융합 비교 CSV](results/rtx3080/grouped-gemm-gather.csv)

@@ -60,3 +60,15 @@ mkdir -p results/local
 ```
 
 [Design and research notes](GROUPED_GEMM_PLAN.md) · [Eager timings and peak memory](results/rtx3080/grouped-gemm.csv) · [Matched-tile graph timings](results/rtx3080/grouped-gemm-graph.csv)
+
+### Fusing token gathers into grouped GEMM
+
+Pass CUDA token IDs to the direct scheduler to read input activations inside the GEMM. Each expert assignment gets its own output row, including repeated assignments of the same token. The baseline first gathers the same activations with `index_select` and then calls the same packed GEMM. The experiment covers forward execution from existing routing metadata through per-assignment output.
+
+On the RTX 3080, for 16,384 shuffled assignments across 32 experts with skewed routing, time fell from **971.25 to 875.18 µs** and peak PyTorch allocation above the resident inputs fell from **76 to 44 MiB**. The eliminated input buffer was 16,384 × 1,024 FP16 elements. CUDA Graph replay produced the reference output after both token IDs and group offsets changed.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_gather_bench.py)
+```
+
+[Gather comparison CSV](results/rtx3080/grouped-gemm-gather.csv)

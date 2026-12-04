@@ -31,3 +31,7 @@ Run `.venv/bin/python grouped_gemm_test.py` from the repository root. To reprodu
 The independent [Claude implementation](experiments/claude_grouped_gemm/) adds vectorized direct lookup and a GPU-built tile map. The RTX 3080 correctness suite passed for FP16 and BF16, including both dynamic CUDA Graph variants. The [shared benchmark](results/rtx3080/grouped-gemm.csv) compares both implementations on eight matching cases. The main prototype uses 16×32 output tiles; the Claude variants use 64×128 tiles and share the same GEMM body. Comparisons between those prototypes therefore include tile and implementation differences, while comparisons between Claude's two dynamic methods include the cost of building the map on each call.
 
 The [matched-tile CUDA Graph sweep](results/rtx3080/grouped-gemm-graph.csv) compares the direct and mapped variants with a persistent fixed-CTA scheduler adapted from the Triton tutorial, sharing the GEMM tile body. All paths passed reference checks after changing device offsets between replays.
+
+## Gather fusion follow-up
+
+The direct scheduler optionally reads input rows through a CUDA token-ID array. Repeated IDs remain separate assignments in the packed output. The [gather benchmark](results/rtx3080/grouped-gemm-gather.csv) compares the fused path with `index_select` followed by the same grouped kernel. It checks graph replay after changing IDs and group offsets. This isolates the materialized-gather cost. A full routed layer and vLLM comparison would also need matching routing, activation, and combine semantics.

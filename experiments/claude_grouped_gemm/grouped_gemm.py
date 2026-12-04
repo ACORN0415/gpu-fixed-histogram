@@ -36,7 +36,8 @@ DEFAULT_CONFIG = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=
 @triton.jit
 def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
-               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+               token_ids=None, input_rows=0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -44,6 +45,10 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     mask_n = cols < N
     # Clamp masked rows/cols to a valid address so loads never form wild pointers.
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
+    if token_ids is not None:
+        tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
+        mask_m = mask_m & (tokens >= 0) & (tokens < input_rows)
+        safe_rows = tl.where(mask_m, tokens, 0).to(tl.int64)
     safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
     a_ptrs = a_ptr + safe_rows[:, None] * stride_am + rk[None, :] * stride_ak
     b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
@@ -51,13 +56,16 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
-        a = tl.load(a_ptrs, mask=rk[None, :] < k_left, other=0.0)
+        input_mask = rk[None, :] < k_left
+        if token_ids is not None:
+            input_mask = input_mask & mask_m[:, None]
+        a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         b = tl.load(b_ptrs, mask=rk[:, None] < k_left, other=0.0)
         acc = tl.dot(a, b, acc)  # fp16/bf16 operands, fp32 accumulation
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
     c_ptrs = c_ptr + rows.to(tl.int64)[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
-    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=(rows[:, None] < row_end) & mask_n[None, :])
 
 
 @triton.jit
@@ -84,7 +92,7 @@ def grouped_gemm_direct_kernel(
         a_ptr, b_ptr, c_ptr, offs_ptr, M, N, K, E, num_slots,
         stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-        BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr):
+        BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr, token_ids=None, input_rows=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
     live = e_idx < E
@@ -100,7 +108,7 @@ def grouped_gemm_direct_kernel(
     if row_start < end:
         _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
-                   BLOCK_M, BLOCK_N, BLOCK_K)
+                   BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows)
 
 
 @triton.jit
@@ -151,7 +159,7 @@ def num_row_slots(M, E, block_m):
     return E + M // block_m
 
 
-def _check(a, b, offs, out):
+def _check(a, b, offs, out, output_rows=None):
     if a.ndim != 2 or b.ndim != 3:
         raise ValueError("expected a [M, K] and b [E, K, N]")
     if a.dtype not in (torch.float16, torch.bfloat16) or b.dtype != a.dtype:
@@ -164,7 +172,7 @@ def _check(a, b, offs, out):
         raise ValueError("a, b and offs must share a device (offs stays on the GPU)")
     if b.shape[0] == 0:
         raise ValueError("expected at least one expert")
-    M, N = a.shape[0], b.shape[2]
+    M, N = a.shape[0] if output_rows is None else output_rows, b.shape[2]
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=a.dtype)
     elif out.shape != (M, N) or out.dtype != a.dtype or out.device != a.device:
@@ -177,12 +185,27 @@ def _strides(a, b, out):
             out.stride(0), out.stride(1))
 
 
-def grouped_gemm_direct(a, b, offs, out=None, config=None):
+def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None):
+    """Return grouped outputs, optionally gathering token rows inside GEMM.
+
+    With token_ids, offs splits the assignments rather than the input rows.
+    Repeated token IDs are independent assignments. Supply in-range indices
+    and ordered GPU offsets; forward only.
+    """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
-    out = _check(a, b, offs, out)
-    (M, K), (E, _, N) = a.shape, b.shape
+    if token_ids is not None:
+        if (not a.is_cuda or token_ids.device != a.device or token_ids.ndim != 1
+                or token_ids.dtype not in (torch.int32, torch.int64) or not token_ids.is_contiguous()):
+            raise ValueError("Expected contiguous 1-D CUDA int32 or int64 token IDs")
+    output_rows = None if token_ids is None else token_ids.numel()
+    out = _check(a, b, offs, out, output_rows)
+    input_rows, K = a.shape
+    M, N = out.shape
+    E = b.shape[0]
     if M == 0 or N == 0:
         return out
+    if input_rows == 0:
+        raise ValueError("Cannot gather from an empty input")
     slots = num_row_slots(M, E, cfg["BLOCK_M"])
     grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
     with _on(a.device):
@@ -190,6 +213,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None):
             a, b, out, offs, M, N, K, E, slots, *_strides(a, b, out),
             BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
             BLOCK_E=max(16, triton.next_power_of_2(E)), GROUP_M=cfg["GROUP_M"],
+            token_ids=token_ids, input_rows=input_rows,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return out
 
