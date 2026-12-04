@@ -1,0 +1,21 @@
+/home/python-gpu-audit/.venv/lib/python3.10/site-packages/torch/_subclasses/functional_tensor.py:368: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:84.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+2.14.1+cu126 12.6 3.8.0 NVIDIA GeForce RTX 3080
+4096 64 uniform torch.bincount=146.5us scatter_add=45.2us torch.histc fixed=24.1us Triton fixed histogram=104.0us
+4096 64 90% zero contiguous torch.bincount=234.9us scatter_add=45.7us torch.histc fixed=35.1us Triton fixed histogram=97.5us
+4096 64 90% zero shuffled torch.bincount=208.5us scatter_add=47.4us torch.histc fixed=35.9us Triton fixed histogram=98.9us
+4096 1024 uniform torch.bincount=171.0us scatter_add=58.3us torch.histc fixed=24.4us Triton fixed histogram=104.3us
+4096 1024 90% zero contiguous torch.bincount=172.2us scatter_add=45.7us torch.histc fixed=45.1us Triton fixed histogram=98.8us
+4096 1024 90% zero shuffled torch.bincount=165.8us scatter_add=44.9us torch.histc fixed=42.9us Triton fixed histogram=100.9us
+262144 64 uniform torch.bincount=174.9us scatter_add=86.2us torch.histc fixed=26.4us Triton fixed histogram=97.2us
+262144 64 90% zero contiguous torch.bincount=277.9us scatter_add=172.7us torch.histc fixed=105.0us Triton fixed histogram=103.7us
+262144 64 90% zero shuffled torch.bincount=280.5us scatter_add=176.9us torch.histc fixed=106.6us Triton fixed histogram=103.6us
+262144 1024 uniform torch.bincount=173.8us scatter_add=49.4us torch.histc fixed=27.4us Triton fixed histogram=146.9us
+262144 1024 90% zero contiguous torch.bincount=344.1us scatter_add=148.4us torch.histc fixed=178.1us Triton fixed histogram=105.4us
+262144 1024 90% zero shuffled torch.bincount=299.3us scatter_add=151.2us torch.histc fixed=177.5us Triton fixed histogram=110.4us
+4194304 64 uniform torch.bincount=270.0us scatter_add=1285.5us torch.histc fixed=90.8us Triton fixed histogram=139.4us
+4194304 64 90% zero contiguous torch.bincount=1149.3us scatter_add=2526.7us torch.histc fixed=1078.6us Triton fixed histogram=156.6us
+4194304 64 90% zero shuffled torch.bincount=1225.0us scatter_add=2596.3us torch.histc fixed=951.4us Triton fixed histogram=153.3us
+4194304 1024 uniform torch.bincount=272.6us scatter_add=372.0us torch.histc fixed=73.9us Triton fixed histogram=157.4us
+4194304 1024 90% zero contiguous torch.bincount=1486.1us scatter_add=2447.9us torch.histc fixed=1199.3us Triton fixed histogram=185.1us
+4194304 1024 90% zero shuffled torch.bincount=1481.8us scatter_add=2398.9us torch.histc fixed=1231.7us Triton fixed histogram=176.5us
