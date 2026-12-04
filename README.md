@@ -212,3 +212,21 @@ tile = dict(BLOCK_M=16, BLOCK_N=128, BLOCK_K=64, num_warps=4, num_stages=2, GROU
 At 64 balanced tokens, CUDA Graph time was **166.66 µs** with the project defaults, **91.52 µs** with the selected tile, and **102.18 µs** in vLLM. At the held-out 256-token skewed case the times were **245.69, 157.88, and 225.28 µs**, respectively. The tuned path used the same peak temporary allocation as the project default. These results apply to the tested RTX 3080 expert shapes. Runtime defaults stay unchanged.
 
 [Tuning measurements](results/rtx3080/moe-int8-tile-sweep.csv) · [Validation samples](results/rtx3080/moe-int8-tile-validation.csv)
+
+### Experimental group-wise INT4 weights
+
+`pack_int4_expert_weights` stores two symmetric INT4 codes per byte with FP32 scales for groups of 32, 64, or 128 input channels. The direct grouped GEMM unpacks and scales its own weight tile. Choose an even K tile that divides the group size. Pass `int4_group=64` and the two scale tensors as `weight_scales` to use the 64-channel format.
+
+| 32 experts, 1,024 tokens | FP16 | INT8 | INT4 (64-channel groups) |
+|---|---:|---:|---:|
+| Expert weight storage | 216.00 MiB | 108.47 MiB | 60.75 MiB |
+| Wall time | 915 µs | 917 µs | 1,920 µs |
+| Relative output L2 error vs FP16 | 0% | 1.37% | 18.94% |
+
+These RTX 3080 timings are medians of three runs. Packed INT4 reduces storage, and the unpack/scale path increases latency in the tested large workload. Output error was measured on synthetic expert inputs. This is an experimental format, with the existing FP16 and INT8 paths retained.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_int4_bench.py)
+```
+
+[FP16, INT8 and INT4 measurements](results/rtx3080/moe-int4.csv)

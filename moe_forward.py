@@ -148,7 +148,7 @@ def combine(source, inverse, probabilities):
 @torch.no_grad()
 def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
                 scheduler="direct", fused_swiglu=False, down_config=None, fused_combine=False,
-                route_kernel_sort=False, weight_scales=None):
+                route_kernel_sort=False, weight_scales=None, int4_group=0):
     """Return one output row per token, with FP32 weighted accumulation.
 
     Weights are [experts, hidden, 2*intermediate] and
@@ -162,22 +162,30 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     atomics. Deterministic mode uses the separate ordered reduction.
     Set route_kernel_sort to use single-kernel routing for up to 512 assignments.
     Pass per-output scales for INT8 gate/up and down weights with direct scheduling.
+    For packed INT4 weights, set int4_group and pass group-wise FP32 scales.
     """
     if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
             or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
             or expert_ids.shape[0] != a.shape[0] or not 1 <= expert_ids.shape[1] <= 16
-            or gate_up.shape[0] != down.shape[0] or gate_up.shape[1] != a.shape[1]
-            or down.shape[2] != a.shape[1] or gate_up.shape[2] != 2 * down.shape[1]
+            or gate_up.shape[0] != down.shape[0] or gate_up.shape[2] % 2
+            or down.shape[2] != a.shape[1]
             or min(a.shape[1], down.shape[1], down.shape[0]) == 0 or down.shape[0] > 1024
             or a.dtype not in (torch.float16, torch.bfloat16)
             or probabilities.dtype not in (torch.float16, torch.bfloat16, torch.float32)
             or not a.is_cuda or any(t.device != a.device for t in (gate_up, down, expert_ids, probabilities))):
         raise ValueError("Incompatible CUDA MoE tensors")
+    hidden, intermediate = a.shape[1], gate_up.shape[2] // 2
+    expected_up, expected_down = (triton.cdiv(hidden, 2), triton.cdiv(intermediate, 2)) if int4_group else (
+        hidden, intermediate)
+    if not intermediate or gate_up.shape[1] != expected_up or down.shape[1] != expected_down:
+        raise ValueError("Incompatible expert projection dimensions")
     if scheduler not in ("direct", "mapped-down"):
         raise ValueError("Expected direct or mapped-down scheduling")
+    if int4_group and weight_scales is None:
+        raise ValueError("INT4 mode requires group scales")
     if weight_scales is not None and (scheduler != "direct" or len(weight_scales) != 2
                                       or any(scale is None for scale in weight_scales)):
-        raise ValueError("INT8 mode requires direct scheduling and two scale tensors")
+        raise ValueError("Quantized mode requires direct scheduling and two scale tensors")
     scale_up, scale_down = (None, None) if weight_scales is None else weight_scales
     fused_combine = fused_combine and not torch.are_deterministic_algorithms_enabled()
     if fused_combine and scheduler != "direct":
@@ -189,7 +197,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         if fused_combine and route.assignments is None:
             raise ValueError("Prepare the route with keep_assignments=True for fused combine")
         first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens,
-                                    swiglu=fused_swiglu, weight_scales=scale_up)
+                                    swiglu=fused_swiglu, weight_scales=scale_up, int4_group=int4_group)
         activated = first if fused_swiglu else swiglu(first)
         del first
         config_down = config if down_config is None else down_config
@@ -198,12 +206,12 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
             accum = torch.zeros(a.shape, device=a.device, dtype=torch.float32)
             grouped_gemm_direct(activated, down, route.offsets, out=accum, config=config_down,
                                 combine_assignments=route.assignments, combine_weights=probabilities,
-                                weight_scales=scale_down)
+                                weight_scales=scale_down, int4_group=int4_group)
             del activated
             return accum.to(a.dtype)
         if scheduler == "direct":
             second = grouped_gemm_direct(activated, down, route.offsets, config=config_down,
-                                         weight_scales=scale_down)
+                                         weight_scales=scale_down, int4_group=int4_group)
         else:
             second = grouped_gemm_mapped(activated, down, route.offsets, config=config_down)
         del activated

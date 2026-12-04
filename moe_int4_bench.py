@@ -1,0 +1,105 @@
+"""Measure packed INT4 expert weights against FP16 and weight-only INT8."""
+
+import csv
+
+import torch
+from torch.nn import functional as F
+
+from grouped_gemm_bench import measure
+from moe_forward import moe_forward
+from moe_quantization import pack_int4_expert_weights, quantize_expert_weights
+from moe_quantization_bench import size_bytes
+from moe_route_bench import graph_times
+from moe_router_bench import GRAPH_CALLS, graph_batch
+
+
+def unpack_reference(packed, scales, k, group_size, dtype):
+    u = packed.to(torch.int32)
+    codes = torch.stack((u & 15, u >> 4), dim=2).flatten(1, 2)[:, :k] - 8
+    return (codes.float() * scales.repeat_interleave(group_size, dim=1)[:, :k]).to(dtype)
+
+
+def check():
+    for dtype, group in ((torch.float16, 32), (torch.float16, 64), (torch.bfloat16, 128)):
+        a = torch.randn(13, 135, dtype=dtype, device="cuda") * 0.2
+        w1 = torch.randn(5, 135, 142, dtype=dtype, device="cuda") * 0.2
+        w2 = torch.randn(5, 71, 135, dtype=dtype, device="cuda") * 0.2
+        w1[0, :, 0] = 0
+        q1, s1 = pack_int4_expert_weights(w1, group)
+        q2, s2 = pack_int4_expert_weights(w2, group)
+        d1 = unpack_reference(q1, s1, 135, group, dtype)
+        d2 = unpack_reference(q2, s2, 71, group, dtype)
+        assert not torch.count_nonzero(d1[0, :, 0]).item()
+        ids = torch.randint(5, (13, 3), device="cuda", dtype=torch.int32)
+        p = torch.rand(13, 3, device="cuda").softmax(1)
+        for atomic in (False, True):
+            options = dict(fused_swiglu=True, route_kernel_sort=True, fused_combine=atomic)
+            quant = dict(**options, weight_scales=(s1, s2), int4_group=group)
+            moe_forward(a, q1, q2, ids, p, **quant)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = moe_forward(a, q1, q2, ids, p, **quant)
+            for _ in range(2):
+                ids.add_(1).remainder_(5)
+                p.copy_(p.roll(1, 1))
+                graph.replay()
+                torch.testing.assert_close(actual, moe_forward(a, d1, d2, ids, p, **options),
+                                           rtol=0.015, atol=0.002)
+    print("Packed INT4 reference, odd K, zero channels and changed-route graph replay passed.", flush=True)
+
+
+@torch.no_grad()
+def main():
+    torch.manual_seed(587)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    check()
+    print(torch.__version__, torch.cuda.get_device_name(), flush=True)
+    group = 64
+    with open("moe-int4.csv", "w", newline="") as sink:
+        writer = csv.writer(sink, lineterminator="\n")
+        writer.writerow(("experts", "tokens", "hidden", "intermediate", "top_k", "method",
+                         "weight_bytes", "wall_us", "peak_allocated_bytes", "graph_gpu_us",
+                         "relative_l2_vs_fp16", "cosine_vs_fp16"))
+        for e, t, h, f, k in ((8, 32, 256, 512, 2), (32, 256, 512, 1024, 4),
+                               (32, 1024, 768, 1536, 4)):
+            a = torch.randn(t, h, device="cuda", dtype=torch.float16)
+            w1 = (torch.randn(e, 2 * f, h, device="cuda", dtype=a.dtype) * h**-0.5).transpose(-1, -2)
+            w2 = (torch.randn(e, h, f, device="cuda", dtype=a.dtype) * f**-0.5).transpose(-1, -2)
+            q1, s1 = quantize_expert_weights(w1)
+            q2, s2 = quantize_expert_weights(w2)
+            q41, s41 = pack_int4_expert_weights(w1, group)
+            q42, s42 = pack_int4_expert_weights(w2, group)
+            ids = torch.arange(t * k, device="cuda", dtype=torch.int32).reshape(t, k) % e
+            ids[:3 * t // 4] %= k
+            p = torch.rand(t, k, device="cuda").softmax(1)
+            options = dict(fused_swiglu=True, route_kernel_sort=True)
+            methods = {
+                "fp16": lambda: moe_forward(a, w1, w2, ids, p, **options),
+                "int8": lambda: moe_forward(a, q1, q2, ids, p, **options, weight_scales=(s1, s2)),
+                "int4": lambda: moe_forward(a, q41, q42, ids, p, **options, weight_scales=(s41, s42),
+                                            int4_group=group),
+            }
+            storage = dict(fp16=size_bytes(w1, w2), int8=size_bytes(q1, q2, s1, s2),
+                           int4=size_bytes(q41, q42, s41, s42))
+            baseline = methods["fp16"]().float()
+            errors = {}
+            for name, method in methods.items():
+                output = method().float()
+                assert torch.isfinite(output).all()
+                errors[name] = (((output - baseline).norm() / baseline.norm()).item(),
+                                F.cosine_similarity(output.flatten(), baseline.flatten(), dim=0).item())
+                for _ in range(3):
+                    method()
+            measurements = list(measure(methods))
+            graphs = graph_times({name: graph_batch(method) for name, method in methods.items()})
+            for name, wall, peak in measurements:
+                row = (e, t, h, f, k, name, storage[name], round(wall, 2), peak,
+                       round(graphs[name] / GRAPH_CALLS, 2), *errors[name])
+                writer.writerow(row)
+                print(*row, flush=True)
+            sink.flush()
+
+
+if __name__ == "__main__":
+    main()
