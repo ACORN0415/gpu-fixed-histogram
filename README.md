@@ -149,3 +149,15 @@ On the RTX 3080, for 128 tokens and top-4 balanced routing, metadata preparation
 ```
 
 [Small-batch routing results](results/rtx3080/moe-route.csv)
+
+### Fused router top-k and normalization
+
+`fused_topk_softmax` selects experts and normalizes the selected logits in a single kernel. It accepts finite FP16, BF16, or FP32 CUDA logits, emits FP32 probabilities, and orders tied scores by expert ID. `moe_forward_from_logits` connects this router to the existing expert path.
+
+In the 32-token, 32-expert, top-2 case, batched CUDA Graph measurements on RTX 3080 put router GPU time at **11.28 µs** for PyTorch `topk` plus softmax and **1.45 µs** for the fused router. Plain router calls took **63.49 and 65.49 µs**, respectively. In the matched expert forward, graph GPU time fell from **63.55 to 51.34 µs**. These are medians over three runs, with 16 calls packed into each measured graph replay. The test starts at router logits and does not include the projection that produces logits.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_router_bench.py)
+```
+
+[Router benchmark](results/rtx3080/moe-router.csv)
