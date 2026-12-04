@@ -137,3 +137,15 @@ With 1,024 tokens, hidden size 1,024, intermediate size 256, and balanced top-8 
 ```
 
 [Three-run output-combination results](results/rtx3080/moe-combine.csv)
+
+### Small-batch routing in one kernel
+
+Set `route_kernel_sort=True` to fuse the stable expert sort, expert offsets, and forward/inverse assignment mapping for up to 512 assignments. Larger batches fall back to the existing CUDA sort. The fused route preserves the exact metadata order, including repeated expert IDs.
+
+On the RTX 3080, for 128 tokens and top-4 balanced routing, metadata preparation went from **147 to 67 µs** and expert forward from **375 to 277 µs**. CUDA Graph execution of the expert forward went from **84.66 to 60.95 µs**. These are medians across three runs with the same SwiGLU expert implementation. The option stays explicit.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_route_bench.py)
+```
+
+[Small-batch routing results](results/rtx3080/moe-route.csv)

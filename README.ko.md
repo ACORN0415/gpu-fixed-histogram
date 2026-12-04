@@ -136,3 +136,15 @@ python /path/to/torch-gpu-optimization/moe_tile_tune.py
 ```
 
 [출력 병합 3회 실측 결과](results/rtx3080/moe-combine.csv)
+
+### 소규모 배치의 단일 커널 라우팅
+
+`route_kernel_sort=True`를 설정하면 배정이 512개 이하일 때 전문가 기준 안정 정렬, 전문가별 그룹 경계, 배정 순서와 역순서 계산을 Triton 커널 하나로 처리합니다. 더 큰 입력은 기존 CUDA 정렬로 돌아갑니다. 중복 전문가 번호가 있어도 기존 메타데이터와 순서까지 일치합니다.
+
+RTX 3080의 128토큰·top-4 균등 입력에서 라우팅 준비 시간은 **147 → 67 µs**, 전문가 순방향 전체 시간은 **375 → 277 µs**였습니다. 순방향 CUDA Graph 재실행도 **84.66 → 60.95 µs**로 줄었습니다. 같은 SwiGLU 전문가 구현으로 세 번 비교한 중앙값이며, 새 경로는 옵션으로 제공합니다.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_route_bench.py)
+```
+
+[소규모 배치 라우팅 결과](results/rtx3080/moe-route.csv)

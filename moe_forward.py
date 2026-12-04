@@ -17,6 +17,27 @@ class Route(NamedTuple):
 
 
 @triton.jit
+def _route_small(ids, tokens, offsets, inverse, assignments, count,
+                 experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
+                 expert_block: tl.constexpr):
+    row = tl.arange(0, block)
+    expert = tl.load(ids + row, row < count, other=experts).to(tl.int32)
+    valid_expert = (expert >= 0) & (expert < experts)
+    expert = tl.where(valid_expert, expert, experts)
+    # The assignment index breaks ties, preserving the stable expert order.
+    key = tl.sort(expert * block + row, descending=False)
+    permutation = key % block
+    tl.store(tokens + row, permutation // top_k, row < count)
+    tl.store(inverse + permutation, row, row < count)
+    if assignments is not None:
+        tl.store(assignments + row, permutation, row < count)
+    counts = tl.histogram(expert, expert_block, mask=(row < count) & valid_expert)
+    bounds = tl.cumsum(counts)
+    e = tl.arange(0, expert_block)
+    tl.store(offsets + e, bounds, e < experts)
+
+
+@triton.jit
 def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, count,
                     experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
                     expert_block: tl.constexpr):
@@ -39,13 +60,26 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, count,
         tl.store(offsets + expert, lo, expert < experts)
 
 
-def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False):
+def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False):
     """Sort assignments by expert and retain the inverse for token-order output."""
     if (expert_ids.ndim != 2 or not expert_ids.is_cuda
             or expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.shape[1] == 0
             or not 1 <= experts <= 1024 or expert_ids.numel() > 2**31 - 1):
         raise ValueError("Expected a CUDA integer [tokens, top_k] tensor and a valid expert count")
     top_k = expert_ids.shape[1]
+    if kernel_sort and expert_ids.numel() <= 512:
+        count = expert_ids.numel()
+        tokens = torch.empty(count, device=expert_ids.device, dtype=torch.int32)
+        offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
+        inverse = torch.empty_like(tokens)
+        assignments = torch.empty_like(tokens) if keep_assignments else None
+        with torch.cuda.device(expert_ids.device):
+            _route_small[(1,)](
+                expert_ids.flatten(), tokens, offsets, inverse, assignments, count,
+                experts, top_k, max(16, triton.next_power_of_2(count)),
+                max(2, triton.next_power_of_2(experts)),
+            )
+        return Route(tokens, offsets, inverse, assignments)
     sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
     assignments = permutation if keep_assignments else None
     if fused:
@@ -113,7 +147,8 @@ def combine(source, inverse, probabilities):
 
 @torch.no_grad()
 def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
-                scheduler="direct", fused_swiglu=False, down_config=None, fused_combine=False):
+                scheduler="direct", fused_swiglu=False, down_config=None, fused_combine=False,
+                route_kernel_sort=False):
     """Return one output row per token, with FP32 weighted accumulation.
 
     Weights are [experts, hidden, 2*intermediate] and
@@ -125,6 +160,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     Set down_config to tune the second projection independently of config.
     Set fused_combine to accumulate directly in the down projection using FP32
     atomics. Deterministic mode uses the separate ordered reduction.
+    Set route_kernel_sort to use single-kernel routing for up to 512 assignments.
     """
     if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
             or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
@@ -144,7 +180,8 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         raise ValueError("Fused combine requires direct scheduling")
     with torch.cuda.device(a.device):
         if route is None:
-            route = prepare_route(expert_ids, gate_up.shape[0], keep_assignments=fused_combine)
+            route = prepare_route(expert_ids, gate_up.shape[0], keep_assignments=fused_combine,
+                                  kernel_sort=route_kernel_sort)
         if fused_combine and route.assignments is None:
             raise ValueError("Prepare the route with keep_assignments=True for fused combine")
         first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens,
