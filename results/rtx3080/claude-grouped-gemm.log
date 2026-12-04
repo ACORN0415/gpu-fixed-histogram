@@ -1,0 +1,12 @@
+/home/python-gpu-audit/.venv/lib/python3.10/site-packages/torch/_subclasses/functional_tensor.py:368: UserWarning: Failed to initialize NumPy: No module named 'numpy' (Triggered internally at /__w/pytorch/pytorch/torch/csrc/utils/tensor_numpy.cpp:84.)
+  cpu = _conversion_method_template(device=torch.device("cpu"))
+2.14.1+cu126 3.8.0 NVIDIA GeForce RTX 3080 (8, 6) {'BLOCK_M': 64, 'BLOCK_N': 128, 'BLOCK_K': 32, 'GROUP_M': 8, 'num_warps': 4, 'num_stages': 3}
+K=1024 N=1408 E=8 M=128 balanced: eager=234.4 grouped_mm=272.2 direct=47.9 mapped=180.0 mapped_pre=50.1 map_build=36.6 static_cpu=54.2 direct_graph=47.4 mapped_graph=49.6
+K=1024 N=1408 E=8 M=128 skewed: eager=270.8 grouped_mm=260.9 direct=55.3 mapped=102.3 mapped_pre=54.0 map_build=36.8 static_cpu=53.8 direct_graph=46.8 mapped_graph=50.5
+K=1024 N=1408 E=8 M=4096 balanced: eager=413.3 grouped_mm=478.2 direct=223.6 mapped=263.5 mapped_pre=236.6 map_build=34.3 static_cpu=236.7 direct_graph=237.2 mapped_graph=301.9
+K=1024 N=1408 E=8 M=4096 skewed: eager=477.4 grouped_mm=496.8 direct=246.8 mapped=270.2 mapped_pre=267.4 map_build=61.3 static_cpu=244.3 direct_graph=283.4 mapped_graph=256.9
+K=1024 N=1408 E=64 M=128 balanced: eager=1714.0 grouped_mm=1525.1 direct=242.8 mapped=263.9 mapped_pre=230.8 map_build=38.6 static_cpu=287.0 direct_graph=226.7 mapped_graph=250.6
+K=1024 N=1408 E=64 M=128 skewed: eager=1224.7 grouped_mm=1119.3 direct=191.8 mapped=197.4 mapped_pre=187.9 map_build=36.3 static_cpu=192.9 direct_graph=188.4 mapped_graph=192.9
+K=1024 N=1408 E=64 M=4096 balanced: eager=1921.3 grouped_mm=1644.4 direct=478.3 mapped=395.1 mapped_pre=379.8 map_build=35.6 static_cpu=378.9 direct_graph=340.3 mapped_graph=358.5
+K=1024 N=1408 E=64 M=4096 skewed: eager=1857.4 grouped_mm=1476.7 direct=414.1 mapped=418.0 mapped_pre=416.3 map_build=37.4 static_cpu=411.4 direct_graph=431.7 mapped_graph=484.6
+wrote results/rtx3080/claude-grouped-gemm.csv

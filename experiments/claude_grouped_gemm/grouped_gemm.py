@@ -1,0 +1,245 @@
+"""Packed grouped GEMM for SM86 without CPU synchronization.
+
+Contract (matches torch.nn.functional.grouped_mm with 2-D A, 3-D B, offs):
+    a    : [M, K]  fp16/bf16, rows packed by expert (expert e owns rows offs[e-1]:offs[e])
+    b    : [E, K, N] same dtype, any strides (e.g. [E, N, K].transpose(-1, -2))
+    offs : [E] int32 on the same CUDA device, inclusive cumulative row ends,
+           non-decreasing, offs[E-1] <= M. Values are only read on the GPU.
+    out  : [M, N] same dtype; rows >= offs[E-1] are left untouched (garbage if
+           freshly allocated), exactly like grouped_mm.
+
+Nothing reads offs on the host, so the call is CUDA Graph capturable and the
+offset values may change between replays at a fixed (M, N, K, E).
+
+Two schedulers share one GEMM body:
+
+* direct ("slot search"): the grid has E + floor(M/BLOCK_M) row slots.  Expert e
+  starting at row a_e owns slots s_e = floor(a_e/BLOCK_M) + e up to s_{e+1}-1,
+  which is always >= ceil(len_e/BLOCK_M).  Each CTA loads all E offsets and finds
+  its expert as count(s_e <= slot) - 1, then skips excess slots.
+* mapped ("tile map"): a one-launch GPU kernel compacts (expert, row_start) for
+  every real tile into the front of a map of the same E + floor(M/BLOCK_M) size;
+  the GEMM CTA does one O(1) lookup and the excess slots all sit at the tail.
+  Building the same map on the CPU once and reusing it is the static-routing
+  control.
+"""
+import contextlib
+
+import torch
+import triton
+import triton.language as tl
+
+
+DEFAULT_CONFIG = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
+
+
+@triton.jit
+def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+               stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
+               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    rows = row_start + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rk = tl.arange(0, BLOCK_K)
+    mask_m = rows < row_end
+    mask_n = cols < N
+    # Clamp masked rows/cols to a valid address so loads never form wild pointers.
+    safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
+    safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
+    a_ptrs = a_ptr + safe_rows[:, None] * stride_am + rk[None, :] * stride_ak
+    b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
+              + rk[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_left = K - k * BLOCK_K
+        a = tl.load(a_ptrs, mask=rk[None, :] < k_left, other=0.0)
+        b = tl.load(b_ptrs, mask=rk[:, None] < k_left, other=0.0)
+        acc = tl.dot(a, b, acc)  # fp16/bf16 operands, fp32 accumulation
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+    c_ptrs = c_ptr + rows.to(tl.int64)[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _swizzle(pid, num_slots, N, BLOCK_N: tl.constexpr, GROUP_M: tl.constexpr):
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    in_group = GROUP_M * num_pid_n
+    first_m = (pid // in_group) * GROUP_M
+    group_size = tl.minimum(num_slots - first_m, GROUP_M)
+    local = pid % in_group
+    return first_m + local % group_size, local // group_size
+
+
+@triton.jit
+def _load_bounds(offs_ptr, expert, M):
+    start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
+    end = tl.load(offs_ptr + expert)
+    start = tl.minimum(tl.maximum(start, 0), M)
+    end = tl.minimum(tl.maximum(end, start), M)
+    return start, end
+
+
+@triton.jit
+def grouped_gemm_direct_kernel(
+        a_ptr, b_ptr, c_ptr, offs_ptr, M, N, K, E, num_slots,
+        stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+        BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr):
+    slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+    e_idx = tl.arange(0, BLOCK_E)
+    live = e_idx < E
+    starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
+    starts = tl.minimum(tl.maximum(starts, 0), M)
+    first_slot = starts // BLOCK_M + e_idx
+    # first_slot is strictly increasing for non-decreasing offsets and
+    # first_slot[0] == 0, so this is the largest e with first_slot[e] <= slot.
+    expert = tl.sum((live & (first_slot <= slot)).to(tl.int32), axis=0) - 1
+    own_first = tl.sum(tl.where(e_idx == expert, first_slot, 0), axis=0)
+    start, end = _load_bounds(offs_ptr, expert, M)
+    row_start = start + (slot - own_first) * BLOCK_M
+    if row_start < end:
+        _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
+                   stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
+                   BLOCK_M, BLOCK_N, BLOCK_K)
+
+
+@triton.jit
+def build_tile_map_kernel(offs_ptr, tile_expert_ptr, tile_row_ptr, M, E, num_slots,
+                          BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_T: tl.constexpr):
+    e_idx = tl.arange(0, BLOCK_E)
+    live = e_idx < E
+    ends = tl.load(offs_ptr + e_idx, mask=live, other=0)
+    starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
+    starts = tl.minimum(tl.maximum(starts, 0), M)
+    ends = tl.where(live, tl.minimum(tl.maximum(ends, starts), M), starts)
+    tiles = (ends - starts + BLOCK_M - 1) // BLOCK_M
+    cum = tl.cumsum(tiles, axis=0)  # inclusive; padded lanes add 0 tiles
+    first = cum - tiles
+    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    owner = (live[None, :] & (cum[None, :] <= t[:, None])).to(tl.int32)
+    expert = tl.sum(owner, axis=1)  # first e with cum[e] > t; == E means excess slot
+    hit = e_idx[None, :] == expert[:, None]
+    row = (tl.sum(tl.where(hit, starts[None, :], 0), axis=1)
+           + (t - tl.sum(tl.where(hit, first[None, :], 0), axis=1)) * BLOCK_M)
+    valid = expert < E
+    in_grid = t < num_slots
+    tl.store(tile_expert_ptr + t, tl.where(valid, expert, -1), mask=in_grid)
+    tl.store(tile_row_ptr + t, tl.where(valid, row, 0), mask=in_grid)
+
+
+@triton.jit
+def grouped_gemm_mapped_kernel(
+        a_ptr, b_ptr, c_ptr, offs_ptr, tile_expert_ptr, tile_row_ptr, M, N, K, num_slots,
+        stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr):
+    slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+    expert = tl.load(tile_expert_ptr + slot)
+    if expert >= 0:
+        row_start = tl.load(tile_row_ptr + slot)
+        start, end = _load_bounds(offs_ptr, expert, M)
+        _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
+                   stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
+                   BLOCK_M, BLOCK_N, BLOCK_K)
+
+
+def _on(device):
+    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+
+
+def num_row_slots(M, E, block_m):
+    return E + M // block_m
+
+
+def _check(a, b, offs, out):
+    if a.ndim != 2 or b.ndim != 3:
+        raise ValueError("expected a [M, K] and b [E, K, N]")
+    if a.dtype not in (torch.float16, torch.bfloat16) or b.dtype != a.dtype:
+        raise ValueError("expected matching fp16 or bf16 a and b")
+    if a.shape[1] != b.shape[1]:
+        raise ValueError("K mismatch")
+    if offs.ndim != 1 or offs.dtype != torch.int32 or offs.numel() != b.shape[0]:
+        raise ValueError("expected int32 offs with one entry per expert")
+    if a.device != b.device or offs.device != a.device:
+        raise ValueError("a, b and offs must share a device (offs stays on the GPU)")
+    if b.shape[0] == 0:
+        raise ValueError("expected at least one expert")
+    M, N = a.shape[0], b.shape[2]
+    if out is None:
+        out = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    elif out.shape != (M, N) or out.dtype != a.dtype or out.device != a.device:
+        raise ValueError("bad out tensor")
+    return out
+
+
+def _strides(a, b, out):
+    return (a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
+            out.stride(0), out.stride(1))
+
+
+def grouped_gemm_direct(a, b, offs, out=None, config=None):
+    cfg = {**DEFAULT_CONFIG, **(config or {})}
+    out = _check(a, b, offs, out)
+    (M, K), (E, _, N) = a.shape, b.shape
+    if M == 0 or N == 0:
+        return out
+    slots = num_row_slots(M, E, cfg["BLOCK_M"])
+    grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
+    with _on(a.device):
+        grouped_gemm_direct_kernel[grid](
+            a, b, out, offs, M, N, K, E, slots, *_strides(a, b, out),
+            BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
+            BLOCK_E=max(16, triton.next_power_of_2(E)), GROUP_M=cfg["GROUP_M"],
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+    return out
+
+
+def build_tile_map(offs, M, block_m, block_t=128, out=None):
+    """GPU tile map: (tile_expert, tile_row) int32 [E + M // block_m]; one launch."""
+    E = offs.numel()
+    slots = num_row_slots(M, E, block_m)
+    if out is None:
+        out = (torch.empty(slots, device=offs.device, dtype=torch.int32),
+               torch.empty(slots, device=offs.device, dtype=torch.int32))
+    with _on(offs.device):
+        build_tile_map_kernel[(triton.cdiv(slots, block_t),)](
+            offs, out[0], out[1], M, E, slots,
+            BLOCK_M=block_m, BLOCK_E=max(16, triton.next_power_of_2(E)), BLOCK_T=block_t)
+    return out
+
+
+def build_tile_map_cpu(offs_list, M, block_m):
+    """Static-routing control: same map from host offsets, built once and reused."""
+    E = len(offs_list)
+    slots = num_row_slots(M, E, block_m)
+    tile_expert = [-1] * slots
+    tile_row = [0] * slots
+    t, start = 0, 0
+    for e, end in enumerate(offs_list):
+        for row in range(start, end, block_m):
+            tile_expert[t], tile_row[t] = e, row
+            t += 1
+        start = end
+    return (torch.tensor(tile_expert, dtype=torch.int32), torch.tensor(tile_row, dtype=torch.int32))
+
+
+def grouped_gemm_mapped(a, b, offs, tile_map=None, out=None, config=None):
+    """tile_map=None builds it on the GPU (included in the call); pass a prebuilt
+    map (GPU-built or uploaded from build_tile_map_cpu) to reuse it."""
+    cfg = {**DEFAULT_CONFIG, **(config or {})}
+    out = _check(a, b, offs, out)
+    (M, K), (E, _, N) = a.shape, b.shape
+    if M == 0 or N == 0:
+        return out
+    slots = num_row_slots(M, E, cfg["BLOCK_M"])
+    if tile_map is None:
+        tile_map = build_tile_map(offs, M, cfg["BLOCK_M"])
+    if tile_map[0].numel() != slots or tile_map[0].device != a.device:
+        raise ValueError("tile map does not match this shape / BLOCK_M / device")
+    grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
+    with _on(a.device):
+        grouped_gemm_mapped_kernel[grid](
+            a, b, out, offs, tile_map[0], tile_map[1], M, N, K, slots, *_strides(a, b, out),
+            BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
+            GROUP_M=cfg["GROUP_M"], num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+    return out

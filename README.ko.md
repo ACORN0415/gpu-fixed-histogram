@@ -1,0 +1,61 @@
+# GPU 히스토그램과 그룹 행렬곱 벤치마크
+
+[English](README.md)
+
+## 고정 크기 히스토그램
+
+`fixed_histogram`은 NVIDIA GPU의 1차원 CUDA int64 라벨 텐서를 받아 버킷별 개수를 셉니다. 버킷 수는 2부터 1,024까지 2의 거듭제곱을 지원합니다. 범위 밖 라벨은 제외하고, 지정한 길이의 int64 텐서를 반환합니다.
+
+Triton 커널은 GPU 블록마다 부분 히스토그램을 만들고 PyTorch가 GPU에서 결과를 합산합니다. 출력 길이를 미리 알기 때문에 입력의 최솟값과 최댓값을 CPU로 읽는 과정이 필요 없습니다. 입력 4,194,304개와 버킷 1,024개 조건에서 부분 결과 버퍼는 8 MiB입니다.
+
+### 벤치마크 실행
+
+Linux, Python 3.10, PyTorch 2.14.1+cu126, Triton 3.8.0에서 검증했습니다.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install 'torch==2.14.1' --index-url https://download.pytorch.org/whl/cu126
+bash run.sh results/local
+.venv/bin/python compile_targets.py
+```
+
+### RTX 3080 결과
+
+시간은 동일한 GPU 입력으로 동기화된 호출을 반복한 뒤, 배치별 호출당 시간의 중앙값을 구했습니다. Python 실행 요청과 텐서 할당 비용이 포함됩니다.
+
+| 입력 개수 | 버킷 | 분포 | `torch.bincount` | 고정 범위 `torch.histc` | Triton |
+|---:|---:|---|---:|---:|---:|
+| 4,194,304 | 1,024 | 균등 | 272.6 µs | 73.9 µs | 157.4 µs |
+| 4,194,304 | 64 | 약 90%가 한 버킷에 집중, 섞인 순서 | 1,225.0 µs | 951.4 µs | 153.3 µs |
+| 4,194,304 | 1,024 | 약 90%가 한 버킷에 집중, 섞인 순서 | 1,481.8 µs | 1,231.7 µs | 176.5 µs |
+
+18개 조건에서 네 구현의 결과가 일치했습니다. `histc`는 상한값을 포함하므로 비교에는 범위 안의 라벨만 사용했습니다. CUDA Graph에서 `histc`와 Triton은 입력을 바꾼 뒤에도 정확히 재실행됐습니다. `bincount`는 CPU와 GPU 사이의 복사에서 캡처에 실패했습니다.
+
+실행 성능은 RTX 3080에서 측정했습니다. Ampere, Ada, Hopper, Blackwell의 5개 타깃에 대해서는 오프라인 컴파일을 확인했습니다. [전체 실측 CSV](results/rtx3080/histogram.csv) · [컴파일 결과](compile-targets.csv)
+
+## 그룹 행렬곱
+
+한 텐서에 모아 둔 입력 행을 그룹마다 다른 가중치 행렬과 곱합니다. 호출마다 그룹별 입력 행 수를 바꿀 수 있습니다. Triton 구현은 그룹 경계를 GPU에서 읽습니다. RTX 3080에서 PyTorch 2.14.1+cu126의 기본 FP16 그룹 행렬곱은 경계를 CPU로 복사하고 그룹별로 커널을 실행했습니다. CUDA Graph 캡처도 그 복사에서 실패했습니다.
+
+GPU 경계 직접 탐색, GPU 타일 맵 생성, 고정 CTA 스케줄링을 비교했습니다. 세 구현은 같은 행렬곱 타일 코드를 사용합니다. 고정 CTA 스케줄링은 [Triton 공식 예제](https://triton-lang.org/main/getting-started/tutorials/08-grouped-gemm.html)를 참고해 다른 구현과 동일한 입력 텐서와 GPU 경계를 받도록 맞췄습니다.
+
+| FP16 입력 | 출력 타일 | 고정 CTA | 직접 탐색 | GPU 타일 맵 |
+|---|---|---:|---:|---:|
+| 8개 그룹, 64행, 균등, K=128, N=128 | 16×32 | 12.04 µs | 13.68 µs | 13.03 µs |
+| 8개 그룹, 4,096행, 균등, K=1,024, N=1,408 | 64×128 | 229.50 µs | 210.58 µs | 213.57 µs |
+| 8개 그룹, 4,096행, 편향, K=1,024, N=1,408 | 64×128 | 261.24 µs | 241.09 µs | 233.84 µs |
+
+표는 CUDA Graph 재실행을 묶어서 CUDA 이벤트로 측정한 시간의 중앙값입니다. GPU에서 그룹 경계를 변경한 뒤 세 구현 모두 기준 결과와 일치했습니다. 일반 호출 8개 조건에서 직접 탐색과 고정 CTA의 PyTorch 피크 할당량은 같았고, GPU 타일 맵은 1,024바이트를 추가 사용했습니다. 가장 빠른 구현은 입력 크기와 타일 크기에 따라 달라졌습니다. RTX 3080 한 대에서 합성 데이터의 순방향 연산을 측정했습니다.
+
+저장소 루트에서 위 가상 환경으로 실행합니다.
+
+```bash
+.venv/bin/python grouped_mm_probe.py
+.venv/bin/python grouped_gemm_test.py
+.venv/bin/python experiments/claude_grouped_gemm/test_grouped_gemm.py
+mkdir -p results/local
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_bench.py)
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_graph_bench.py)
+```
+
+[설계 및 참고 논문](GROUPED_GEMM_PLAN.md) · [일반 호출 시간과 피크 메모리](results/rtx3080/grouped-gemm.csv) · [동일 타일 CUDA Graph 결과](results/rtx3080/grouped-gemm-graph.csv)

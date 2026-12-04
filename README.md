@@ -1,4 +1,8 @@
-# GPU fixed histogram benchmark
+# GPU histogram and grouped GEMM benchmarks
+
+[한국어](README.ko.md)
+
+## Fixed-size histogram
 
 A PyTorch and Triton experiment for counting integer labels on an NVIDIA GPU. `fixed_histogram` accepts a one-dimensional CUDA int64 tensor and 2 to 1,024 bins in powers of two. It ignores labels outside the range and returns an int64 tensor with the requested number of bins.
 
@@ -28,3 +32,31 @@ Times are in microseconds per call. Each figure is the median of five synchroniz
 All four implementations agreed on the 18 benchmark cases. The fixed-range `histc` baseline was compared on valid labels because its upper endpoint is inclusive. In the CUDA Graph probe, `histc` and Triton replayed correctly after the input changed. `bincount` failed capture at a CPU–GPU copy.
 
 [Raw RTX 3080 timings](results/rtx3080/histogram.csv) and [offline compile results](compile-targets.csv) are included. Runtime measurements cover the RTX 3080 only. The five offline targets cover variants of Ampere, Ada, Hopper, and Blackwell.
+
+
+## Grouped matrix multiplication
+
+The grouped GEMM experiments multiply packed activations by a separate weight matrix for each group. Group sizes can change between calls. The Triton variants read the group boundaries on the GPU. On RTX 3080 with PyTorch 2.14.1+cu126, the built-in FP16 grouped operation copied the boundaries to the CPU and launched each group separately. The copy also prevented CUDA Graph capture in the probe.
+
+We compared direct lookup, a GPU-built tile map, and a persistent scheduler adapted from the [Triton grouped GEMM tutorial](https://triton-lang.org/main/getting-started/tutorials/08-grouped-gemm.html). The three variants share a GEMM tile implementation. The persistent variant uses packed tensors and GPU offsets to match the other implementations.
+
+| FP16 workload | Output tile | Persistent | Direct lookup | GPU-built map |
+|---|---|---:|---:|---:|
+| 8 groups, 64 rows, balanced, K=128 and N=128 | 16×32 | 12.04 µs | 13.68 µs | 13.03 µs |
+| 8 groups, 4,096 rows, balanced, K=1,024 and N=1,408 | 64×128 | 229.50 µs | 210.58 µs | 213.57 µs |
+| 8 groups, 4,096 rows, skewed, K=1,024 and N=1,408 | 64×128 | 261.24 µs | 241.09 µs | 233.84 µs |
+
+These timings are medians of CUDA-event measurements across batches of graph replays. All three variants matched the reference after changing the GPU offsets. Direct lookup and the persistent variant had the same peak PyTorch allocated bytes in the eight eager benchmark cases. The GPU-built map used 1,024 additional bytes in those cases. The fastest scheduler depends on shape and tile size. Measurements cover one RTX 3080, synthetic inputs, and the forward pass.
+
+Run the tests and benchmarks from the repository root with the environment above.
+
+```bash
+.venv/bin/python grouped_mm_probe.py
+.venv/bin/python grouped_gemm_test.py
+.venv/bin/python experiments/claude_grouped_gemm/test_grouped_gemm.py
+mkdir -p results/local
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_bench.py)
+(cd results/local && ../../.venv/bin/python ../../grouped_gemm_graph_bench.py)
+```
+
+[Design and research notes](GROUPED_GEMM_PLAN.md) · [Eager timings and peak memory](results/rtx3080/grouped-gemm.csv) · [Matched-tile graph timings](results/rtx3080/grouped-gemm-graph.csv)
