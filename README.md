@@ -199,3 +199,16 @@ The [INT8 comparison harness](moe_int8_vllm_bench.py) supplies the same INT8 cod
 Values are medians of three runs. The INT8 outputs had at most **0.042% relative L2 difference** between implementations. The two INT8 paths share the same resident weights. The memory figures measure additional allocations during each forward call. The project used less temporary memory in all eight cases. vLLM was faster in batched graph replay in the six cases with at most 256 tokens.
 
 [Matched FP16 and INT8 results](results/rtx3080/moe-int8-vllm.csv)
+
+#### RTX 3080 short-batch INT8 tile configuration
+
+The [INT8 tuning harness](moe_int8_tile_tune.py) selected a 16×128×64 tile for both projections using 64 tokens, 32 experts and both routing distributions. It then fixed the configuration for three samples per validation case, including held-out token counts of 32, 96, and 256. The expert dimensions were H=512 and F=1,024, and vLLM used default W8A16 settings on the same environment and weights.
+
+```python
+tile = dict(BLOCK_M=16, BLOCK_N=128, BLOCK_K=64, num_warps=4, num_stages=2, GROUP_M=1)
+# Pass config=tile and down_config=tile to moe_forward with weight_scales.
+```
+
+At 64 balanced tokens, CUDA Graph time was **166.66 µs** with the project defaults, **91.52 µs** with the selected tile, and **102.18 µs** in vLLM. At the held-out 256-token skewed case the times were **245.69, 157.88, and 225.28 µs**, respectively. The tuned path used the same peak temporary allocation as the project default. These results apply to the tested RTX 3080 expert shapes. Runtime defaults stay unchanged.
+
+[Tuning measurements](results/rtx3080/moe-int8-tile-sweep.csv) · [Validation samples](results/rtx3080/moe-int8-tile-validation.csv)
