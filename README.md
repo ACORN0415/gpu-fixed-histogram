@@ -125,3 +125,15 @@ python /path/to/torch-gpu-optimization/moe_tile_tune.py
 ```
 
 [Tile sweep](results/rtx3080/moe-tile-sweep.csv) · [Held-out validation](results/rtx3080/moe-tile-validation.csv)
+
+#### Memory-saving output combination
+
+Set `fused_combine=True` to multiply by each routing probability and accumulate into a per-token FP32 buffer in the down projection. This removes the full per-assignment output tensor. FP32 atomics can add contributions in different orders, so deterministic mode uses the fixed-order reduction. The default is the fixed-order path.
+
+With 1,024 tokens, hidden size 1,024, intermediate size 256, and balanced top-8 routing, peak allocation above resident inputs fell from **20.06 to 8.13 MiB**. Median wall time changed from **459 to 471 µs**. Timing was workload-dependent, and the smallest cases stored less data with the ordered path. The FP16/BF16 reference, changed-routing CUDA Graph replay, and deterministic fallback checks passed.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_combine_bench.py)
+```
+
+[Three-run output-combination results](results/rtx3080/moe-combine.csv)

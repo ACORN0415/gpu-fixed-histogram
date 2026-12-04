@@ -124,3 +124,15 @@ python /path/to/torch-gpu-optimization/moe_tile_tune.py
 ```
 
 [타일 탐색 결과](results/rtx3080/moe-tile-sweep.csv) · [별도 입력 검증 결과](results/rtx3080/moe-tile-validation.csv)
+
+#### 출력 병합의 GPU 메모리 절감
+
+`fused_combine=True`를 쓰면 두 번째 행렬곱에서 라우팅 가중치를 곱하고 토큰별 FP32 버퍼에 바로 더합니다. 배정마다 전체 출력 행렬을 따로 저장하는 버퍼가 사라집니다. FP32 원자적 덧셈은 합산 순서가 바뀔 수 있으므로, PyTorch 결정적 실행 모드에서는 고정 순서 합산으로 돌아갑니다. 기본 경로도 고정 순서 합산입니다.
+
+1,024토큰, 은닉 크기 1,024, 중간 크기 256, top-8 균등 입력에서 기존 입력을 제외한 피크 할당량은 **20.06 MiB에서 8.13 MiB**로 줄었습니다. 전체 시간 중앙값은 **459 µs에서 471 µs**로 늘었습니다. 속도는 입력에 따라 달랐고 가장 작은 사례에서는 기존 경로의 메모리 사용량이 더 적었습니다. 독립 FP16·BF16 기준 비교, 라우팅 변경 후 CUDA Graph 재실행, 결정적 실행 경로 검사를 통과했습니다.
+
+```bash
+(cd results/local && ../../.venv/bin/python ../../moe_combine_bench.py)
+```
+
+[출력 병합 3회 실측 결과](results/rtx3080/moe-combine.csv)

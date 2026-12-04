@@ -13,6 +13,7 @@ class Route(NamedTuple):
     tokens: torch.Tensor
     offsets: torch.Tensor
     inverse: torch.Tensor
+    assignments: torch.Tensor | None = None
 
 
 @triton.jit
@@ -38,7 +39,7 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, count,
         tl.store(offsets + expert, lo, expert < experts)
 
 
-def prepare_route(expert_ids, experts, *, fused=True):
+def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False):
     """Sort assignments by expert and retain the inverse for token-order output."""
     if (expert_ids.ndim != 2 or not expert_ids.is_cuda
             or expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.shape[1] == 0
@@ -46,6 +47,7 @@ def prepare_route(expert_ids, experts, *, fused=True):
         raise ValueError("Expected a CUDA integer [tokens, top_k] tensor and a valid expert count")
     top_k = expert_ids.shape[1]
     sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
+    assignments = permutation if keep_assignments else None
     if fused:
         tokens = torch.empty_like(permutation, dtype=torch.int32)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
@@ -55,12 +57,12 @@ def prepare_route(expert_ids, experts, *, fused=True):
                 sorted_experts, permutation, tokens, offsets, inverse, permutation.numel(),
                 experts, top_k, 256, triton.next_power_of_2(experts),
             )
-        return Route(tokens, offsets, inverse)
+        return Route(tokens, offsets, inverse, assignments)
     bounds = torch.arange(experts, device=expert_ids.device, dtype=expert_ids.dtype)
     offsets = torch.searchsorted(sorted_experts, bounds, right=True, out_int32=True)
     positions = torch.arange(permutation.numel(), device=expert_ids.device, dtype=torch.int32)
     inverse = torch.empty_like(positions).scatter_(0, permutation, positions)
-    return Route((permutation // top_k).to(torch.int32), offsets, inverse)
+    return Route((permutation // top_k).to(torch.int32), offsets, inverse, assignments)
 
 
 @triton.jit
@@ -111,7 +113,7 @@ def combine(source, inverse, probabilities):
 
 @torch.no_grad()
 def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, config=None,
-                scheduler="direct", fused_swiglu=False, down_config=None):
+                scheduler="direct", fused_swiglu=False, down_config=None, fused_combine=False):
     """Return one output row per token, with FP32 weighted accumulation.
 
     Weights are [experts, hidden, 2*intermediate] and
@@ -121,6 +123,8 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
     applied after the down projection, and may be FP16, BF16, or FP32.
     Set fused_swiglu to compute the activation inside the gate/up projection.
     Set down_config to tune the second projection independently of config.
+    Set fused_combine to accumulate directly in the down projection using FP32
+    atomics. Deterministic mode uses the separate ordered reduction.
     """
     if (a.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3
             or expert_ids.ndim != 2 or expert_ids.shape != probabilities.shape
@@ -135,15 +139,27 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         raise ValueError("Incompatible CUDA MoE tensors")
     if scheduler not in ("direct", "mapped-down"):
         raise ValueError("Expected direct or mapped-down scheduling")
+    fused_combine = fused_combine and not torch.are_deterministic_algorithms_enabled()
+    if fused_combine and scheduler != "direct":
+        raise ValueError("Fused combine requires direct scheduling")
     with torch.cuda.device(a.device):
         if route is None:
-            route = prepare_route(expert_ids, gate_up.shape[0])
+            route = prepare_route(expert_ids, gate_up.shape[0], keep_assignments=fused_combine)
+        if fused_combine and route.assignments is None:
+            raise ValueError("Prepare the route with keep_assignments=True for fused combine")
         first = grouped_gemm_direct(a, gate_up, route.offsets, config=config, token_ids=route.tokens,
                                     swiglu=fused_swiglu)
         activated = first if fused_swiglu else swiglu(first)
         del first
+        config_down = config if down_config is None else down_config
+        probabilities = probabilities.contiguous()
+        if fused_combine:
+            accum = torch.zeros(a.shape, device=a.device, dtype=torch.float32)
+            grouped_gemm_direct(activated, down, route.offsets, out=accum, config=config_down,
+                                combine_assignments=route.assignments, combine_weights=probabilities)
+            del activated
+            return accum.to(a.dtype)
         project = grouped_gemm_direct if scheduler == "direct" else grouped_gemm_mapped
-        second = project(activated, down, route.offsets,
-                         config=config if down_config is None else down_config)
+        second = project(activated, down, route.offsets, config=config_down)
         del activated
-        return combine(second, route.inverse, probabilities.contiguous())
+        return combine(second, route.inverse, probabilities)
