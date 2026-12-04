@@ -185,3 +185,17 @@ On the RTX 3080, the 32-expert, 1,024-token case used **216 → 108.47 MiB** of 
 ```
 
 [Weight residency, latency, and output error](results/rtx3080/moe-int8.csv)
+
+#### Matched vLLM INT8 comparison
+
+The [INT8 comparison harness](moe_int8_vllm_bench.py) supplies the same INT8 codes, FP32 per-channel scales, FP16 activations and top-k assignments to vLLM 0.34.0 Triton W8A16 and the project. Both run on the same Python 3.12 and PyTorch 2.14.0+cu132 environment. The vLLM runs used default configs because matching RTX 3080 tuning files were unavailable.
+
+| Shape | Wall time vLLM / project | CUDA Graph GPU time vLLM / project | Peak temporary allocation vLLM / project |
+|---|---:|---:|---:|
+| 64 tokens, balanced | 438 / 366 µs | 101 / 162 µs | 0.82 / 0.38 MiB |
+| 1,024 tokens, balanced | 768 / 684 µs | 714 / 639 µs | 37.53 / 18.03 MiB |
+| 1,024 tokens, skewed | 1,123 / 891 µs | 1,096 / 870 µs | 38.53 / 19.03 MiB |
+
+Values are medians of three runs. The INT8 outputs had at most **0.042% relative L2 difference** between implementations. The two INT8 paths share the same resident weights. The memory figures measure additional allocations during each forward call. The project used less temporary memory in all eight cases. vLLM was faster in batched graph replay in the six cases with at most 256 tokens.
+
+[Matched FP16 and INT8 results](results/rtx3080/moe-int8-vllm.csv)
